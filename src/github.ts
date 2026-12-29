@@ -66,6 +66,19 @@ export interface Remark {
 	at: number;
 	body: string;
 }
+
+/** Something to answer on a PR: an unresolved review thread, a review or a comment. */
+export interface Topic {
+	kind: "Review thread" | "Review" | "Comment";
+	url: string;
+	/** Where a thread is, or what a review decided; empty for a comment. */
+	label: string;
+	/** Diff a thread was opened on. */
+	hunk?: string;
+	/** Oldest first; only threads have more than one. */
+	remarks: Remark[];
+}
+
 export interface Details {
 	head: string;
 	base: string;
@@ -73,9 +86,8 @@ export interface Details {
 	deletions: number;
 	files: number;
 	checks: Checks;
-	threads: (Remark & { where: string })[];
-	reviews: (Remark & { state: string })[];
-	comments: Remark[];
+	/** Threads, then reviews, then comments; the last two newest first. */
+	topics: Topic[];
 }
 
 const TIMEOUT_MS = 30_000;
@@ -103,9 +115,9 @@ const LIST_QUERY = `query($q:String!){
 const DETAILS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){pullRequest(number:$number){
     headRefName baseRefName additions deletions changedFiles
-    comments(last:5){nodes{author{login} bodyText createdAt}}
-    latestReviews(first:20){nodes{author{login} state bodyText submittedAt}}
-    reviewThreads(first:100){nodes{isResolved path line comments(last:1){nodes{author{login} bodyText createdAt}}}}
+    comments(last:20){nodes{url author{login} bodyText createdAt}}
+    reviews(last:50){nodes{url author{login} state bodyText submittedAt}}
+    reviewThreads(first:100){nodes{isResolved path line originalLine comments(first:50){nodes{url diffHunk author{login} bodyText createdAt}}}}
     commits(last:1){nodes{commit{${ROLLUP}}}}
   }}
 }`;
@@ -345,6 +357,7 @@ export async function fetchPullRequests(
 }
 
 interface RawRemark {
+	url: string;
 	author: { login: string } | null;
 	bodyText: string;
 	createdAt: string;
@@ -356,9 +369,61 @@ interface RawDetails {
 	deletions: number;
 	changedFiles: number;
 	comments: Nodes<RawRemark>;
-	latestReviews: Nodes<Omit<RawRemark, "createdAt"> & { state: string; submittedAt: string }> | null;
-	reviewThreads: Nodes<{ isResolved: boolean; path: string; line: number | null; comments: Nodes<RawRemark> }>;
+	reviews: Nodes<RawReview> | null;
+	reviewThreads: Nodes<RawThread>;
 	commits: RawCommits;
+}
+
+type RawReview = Omit<RawRemark, "createdAt"> & { state: string; submittedAt: string | null };
+
+interface RawThread {
+	isResolved: boolean;
+	path: string;
+	/** Null once the line is gone from the diff. */
+	line: number | null;
+	originalLine: number | null;
+	comments: Nodes<RawRemark & { diffHunk: string }>;
+}
+
+/**
+ * Reviews with text, and the last decision of each reviewer, newest first. GitHub's `latestReviews`
+ * would leave out whoever was asked to review again, even while their requested changes still count.
+ */
+function reviewTopics(raw: RawDetails): Topic[] {
+	const decided = new Set<string | undefined>();
+	const topics: Topic[] = [];
+	for (const review of present(raw.reviews).reverse()) {
+		// Your own review that was not submitted yet.
+		if (!review.submittedAt) continue;
+		// A review without text or decision only carries thread comments.
+		const decision = review.state !== "COMMENTED" && !decided.has(review.author?.login);
+		if (decision) decided.add(review.author?.login);
+		if (!decision && !review.bodyText.trim()) continue;
+		topics.push({
+			kind: "Review",
+			url: review.url,
+			label: review.state.toLowerCase().replaceAll("_", " "),
+			remarks: [remark(review, review.submittedAt)],
+		});
+	}
+	return topics;
+}
+
+function threadTopic(thread: RawThread): Topic[] {
+	const comments = present(thread.comments);
+	const [opening] = comments;
+	if (!opening) return [];
+	const line = thread.line ?? thread.originalLine;
+	const where = line === null ? thread.path : `${thread.path}:${line}`;
+	return [
+		{
+			kind: "Review thread",
+			url: opening.url,
+			label: oneLine(thread.line === null ? `${where} (outdated)` : where),
+			hunk: clean(opening.diffHunk),
+			remarks: comments.map(comment => remark(comment, comment.createdAt)),
+		},
+	];
 }
 
 function remark(raw: { author: { login: string } | null; bodyText: string }, at: string): Remark {
@@ -381,21 +446,22 @@ export async function fetchDetails(exec: Exec, pr: PullRequest): Promise<Details
 		deletions: raw.deletions,
 		files: raw.changedFiles,
 		checks: summarizeChecks(raw.commits),
-		threads: present(raw.reviewThreads)
-			.filter(thread => !thread.isResolved)
-			.flatMap(thread =>
-				present(thread.comments).map(comment => ({
-					...remark(comment, comment.createdAt),
-					where: oneLine(thread.line === null ? thread.path : `${thread.path}:${thread.line}`),
-				})),
-			),
-		reviews: present(raw.latestReviews).map(review => ({
-			...remark(review, review.submittedAt),
-			state: review.state.toLowerCase().replaceAll("_", " "),
-		})),
-		comments: present(raw.comments)
-			.map(comment => remark(comment, comment.createdAt))
-			.reverse(),
+		topics: [
+			...present(raw.reviewThreads)
+				.filter(thread => !thread.isResolved)
+				.flatMap(threadTopic),
+			...reviewTopics(raw),
+			...present(raw.comments)
+				.map(
+					(comment): Topic => ({
+						kind: "Comment",
+						url: comment.url,
+						label: "",
+						remarks: [remark(comment, comment.createdAt)],
+					}),
+				)
+				.reverse(),
+		],
 	};
 }
 

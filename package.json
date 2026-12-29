@@ -1,6 +1,6 @@
 {
 	"name": "omp-pr-tracker",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"private": true,
 	"description": "omp extension: your open GitHub pull requests over the prompt, with notifications for CI failures and comments",
 	"type": "module",

@@ -1,12 +1,14 @@
 /**
  * Tracks your open pull requests in the repos you register: a widget over the prompt and a `/prs`
- * panel, with a notification when CI fails or someone comments. Polls GitHub through `gh`; registers
- * no tools and sends no messages, so the model never sees any of it.
+ * panel, with a notification when CI fails or someone comments. Polls GitHub through `gh`, without
+ * the model: it only sees the comments you send it from the panel to check, and from then on it is
+ * kept from answering on GitHub.
  */
 import path from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@oh-my-pi/pi-coding-agent";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { Alert } from "./alerts.ts";
+import { BLOCKED, type Check, checkPrompt, repliesOnGitHub } from "./check.ts";
 import { type Exec, fetchDetails, resolveRepo } from "./github.ts";
 import { errorText, type State, Store } from "./store.ts";
 import { openPanel, Widget } from "./view.tsx";
@@ -17,6 +19,10 @@ const WIDGET = "pr-tracker";
 /** Above this many alerts at once (omp was closed for a while), one desktop notification sums them up. */
 const MAX_BANNERS = 3;
 const USAGE = "Usage: /prs [add [owner/repo] | rm owner/repo | list | refresh]";
+/** Session entry that marks a conversation the agent was asked about comments in; survives a resume. */
+const CHECK_ENTRY = "pr-tracker-check";
+/** The same for this process. Global, because subagents may load their own copy of this module. */
+const guard = globalThis as { ompPrTrackerGuard?: boolean };
 
 export default function prTracker(pi: ExtensionAPI): void {
 	pi.setLabel("PR tracker");
@@ -80,7 +86,31 @@ export default function prTracker(pi: ExtensionAPI): void {
 		await running;
 	}
 
+	function restoreGuard(ctx: ExtensionContext): void {
+		if (ctx.agent.kind !== "main") return;
+		guard.ompPrTrackerGuard = ctx.sessionManager
+			.getEntries()
+			.some(entry => entry.type === "custom" && entry.customType === CHECK_ENTRY);
+	}
+
+	pi.on("tool_call", event => {
+		if (!guard.ompPrTrackerGuard) return;
+		const input = event.input as { command?: unknown; code?: unknown };
+		const source = event.toolName === "bash" ? input.command : event.toolName === "eval" ? input.code : undefined;
+		if (typeof source === "string" && repliesOnGitHub(source)) return { block: true, reason: BLOCKED };
+	});
+
+	function askAgent(ctx: ExtensionContext, check: Check): void {
+		guard.ompPrTrackerGuard = true;
+		pi.appendEntry(CHECK_ENTRY);
+		const busy = !ctx.isIdle();
+		// Not awaited: it settles when the agent's turn ends, and omp shows its failures.
+		void pi.sendUserMessage(checkPrompt(check), busy ? { deliverAs: "followUp" } : undefined);
+		if (busy) ctx.ui.notify("The agent will check the comments after its current work", "info");
+	}
+
 	pi.on("session_start", (_event, ctx) => {
+		restoreGuard(ctx);
 		if (ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
 		// Not awaited: startup must not wait for GitHub. `run` handles its own failures.
 		void sync(ctx);
@@ -89,6 +119,7 @@ export default function prTracker(pi: ExtensionAPI): void {
 
 	// omp drops widgets when the conversation changes.
 	pi.on("session_switch", (_event, ctx) => {
+		restoreGuard(ctx);
 		if (ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
 		mounted = false;
 		mount(ctx);
@@ -106,20 +137,22 @@ export default function prTracker(pi: ExtensionAPI): void {
 			if (extra.length > 0) return ctx.ui.notify(USAGE, "warning");
 			try {
 				switch (action) {
-					case undefined:
+					case undefined: {
 						if (ctx.mode !== "tui") return ctx.ui.notify("/prs needs the interactive terminal", "warning");
 						void sync(ctx);
-						await openPanel(ctx, {
+						const check = await openPanel(ctx, {
 							state,
 							refresh: () => sync(ctx, true),
 							details: pr => fetchDetails(exec, pr),
-							open: async pr => {
+							open: async url => {
 								const opener = process.platform === "darwin" ? "open" : "xdg-open";
-								const result = await exec(opener, [pr.url], { timeout: 10_000 });
+								const result = await exec(opener, [url], { timeout: 10_000 });
 								if (result.code !== 0) throw new Error(result.stderr.trim() || `${opener} failed`);
 							},
 						});
+						if (check) askAgent(ctx, check);
 						return;
+					}
 					case "add": {
 						const repo = await resolveRepo(exec, target, ctx.cwd);
 						const added = await store.add(repo);

@@ -3,7 +3,8 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import type { Ci, Details, PullRequest, Remark, Review } from "./github.ts";
+import type { Check } from "./check.ts";
+import type { Ci, Details, PullRequest, Review, Topic } from "./github.ts";
 import { errorText, type State } from "./store.ts";
 
 type Theme = ExtensionContext["ui"]["theme"];
@@ -93,7 +94,32 @@ export function Widget(props: { ctx: ExtensionContext; state: () => State | unde
 	return <canvas paint={paint} />;
 }
 
-function detailRows(theme: Theme, pr: PullRequest, loaded: Details | string | undefined, width: number): string[] {
+const HEADINGS: Record<Topic["kind"], string> = {
+	"Review thread": "Unresolved threads",
+	Review: "Reviews",
+	Comment: "Comments",
+};
+const BODY_ROWS = 6;
+
+/** What can be picked for the agent: a review that only carries thread comments has no text to check. */
+function pickable(loaded: Details | string | undefined): Topic[] {
+	if (typeof loaded !== "object") return [];
+	return loaded.topics.filter(topic => topic.remarks.some(remark => remark.body));
+}
+
+interface Detail {
+	pr: PullRequest;
+	loaded?: Details | string;
+}
+interface Picking {
+	/** URL of the topic under the cursor. */
+	focus: string | undefined;
+	picked: ReadonlySet<string>;
+	/** Receives the rows each topic takes, by URL. */
+	spans: Map<string, { from: number; to: number }>;
+}
+
+function detailRows(theme: Theme, { pr, loaded }: Detail, { focus, picked, spans }: Picking, width: number): string[] {
 	const rows = [
 		...wrap(`${theme.fg("accent", `#${pr.number}`)} ${theme.bold(pr.title)}`, width),
 		theme.fg("muted", pr.url),
@@ -103,14 +129,6 @@ function detailRows(theme: Theme, pr: PullRequest, loaded: Details | string | un
 	if (typeof loaded === "string") return [...rows, "", ...wrap(theme.fg("error", loaded), width)];
 
 	const heading = (text: string): void => void rows.push("", theme.style("strong", text));
-	const body = (text: string, limit: number): void => {
-		const lines = wrap(text.replaceAll("\t", "  ").replace(/\n{2,}/g, "\n"), width - 4);
-		for (const line of lines.slice(0, limit)) rows.push(`    ${line}`);
-		if (lines.length > limit) rows.push(theme.fg("dim", "    …"));
-	};
-	const byline = (remark: Remark, extra?: string): void => {
-		rows.push(`  ${extra ? `${extra} ` : ""}${theme.fg("accent", remark.author)} ${theme.fg("dim", ago(remark.at))}`);
-	};
 
 	rows.push(
 		theme.fg("muted", `${loaded.head} → ${loaded.base} · +${loaded.additions} −${loaded.deletions} in ${plural(loaded.files, "file")}`),
@@ -122,26 +140,29 @@ function detailRows(theme: Theme, pr: PullRequest, loaded: Details | string | un
 		for (const name of pending) rows.push(`  ${ciGlyph(theme, "pending")} ${name}`);
 		if (uncounted > 0) rows.push(theme.fg("dim", `  ${uncounted} more on GitHub`));
 	}
-	if (loaded.threads.length > 0) {
-		heading(`Unresolved threads: ${loaded.threads.length}`);
-		for (const thread of loaded.threads) {
-			byline(thread, theme.fg("warning", thread.where));
-			body(thread.body, 4);
+	const canPick = new Set(pickable(loaded));
+	let kind: Topic["kind"] | undefined;
+	for (const topic of loaded.topics) {
+		if (topic.kind !== kind) {
+			kind = topic.kind;
+			const count = loaded.topics.filter(other => other.kind === kind).length;
+			const of = kind === "Comment" && pr.comments > count ? ` of ${pr.comments}` : "";
+			heading(`${HEADINGS[kind]}: ${count}${of}`);
 		}
-	}
-	if (loaded.reviews.length > 0) {
-		heading("Reviews");
-		for (const review of loaded.reviews) {
-			byline(review, review.state);
-			if (review.body) body(review.body, 4);
+		const from = rows.length;
+		const last = topic.remarks[topic.remarks.length - 1]!;
+		const earlier = topic.remarks.length - 1;
+		const cursor = topic.url === focus ? theme.fg("accent", "›") : " ";
+		const box = !canPick.has(topic) ? "   " : picked.has(topic.url) ? theme.fg("accent", "[x]") : theme.fg("dim", "[ ]");
+		const label = topic.label && `${topic.kind === "Review thread" ? theme.fg("warning", topic.label) : topic.label} `;
+		const time = `${ago(last.at)}${earlier > 0 ? ` · ${earlier} earlier` : ""}`;
+		rows.push(`${cursor} ${box} ${label}${theme.fg("accent", last.author)} ${theme.fg("dim", time)}`);
+		if (last.body) {
+			const lines = wrap(last.body.replaceAll("\t", "  ").replace(/\n{2,}/g, "\n"), Math.max(1, width - 6));
+			for (const line of lines.slice(0, BODY_ROWS)) rows.push(`      ${line}`);
+			if (lines.length > BODY_ROWS) rows.push(theme.fg("dim", "      …"));
 		}
-	}
-	if (loaded.comments.length > 0) {
-		heading(pr.comments > loaded.comments.length ? `Last ${loaded.comments.length} of ${pr.comments} comments` : "Comments");
-		for (const comment of loaded.comments) {
-			byline(comment);
-			body(comment.body, 6);
-		}
+		spans.set(topic.url, { from, to: rows.length });
 	}
 	return rows;
 }
@@ -150,19 +171,22 @@ export interface PanelActions {
 	state: () => State | undefined;
 	refresh: () => Promise<void>;
 	details: (pr: PullRequest) => Promise<Details>;
-	open: (pr: PullRequest) => Promise<void>;
+	open: (url: string) => Promise<void>;
 }
 
-/** Shows the panel and resolves once it closes. */
-export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise<void> {
-	return ctx.ui.custom<void>(
+/** Shows the panel and resolves once it closes, with the comments to check when the user asked for that. */
+export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise<Check | undefined> {
+	return ctx.ui.custom<Check | undefined>(
 		(ui, _theme, _keybindings, done) => {
 			const selected = signal<string | undefined>(undefined);
-			const detail = signal<{ pr: PullRequest; loaded?: Details | string } | undefined>(undefined);
+			const detail = signal<Detail | undefined>(undefined);
+			const focus = signal<string | undefined>(undefined);
+			const picked = signal<ReadonlySet<string>>(new Set());
 			const scroll = signal(0);
 			const note = signal<string | undefined>(undefined);
 			let page = 1;
 			let maxScroll = 0;
+			const spans: Picking["spans"] = new Map();
 
 			const prs = (): readonly PullRequest[] => actions.state()?.snapshot?.prs ?? [];
 			// By URL: a refresh may reorder the list under the cursor.
@@ -183,8 +207,9 @@ export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise
 				}
 			};
 			const load = async (pr: PullRequest): Promise<void> => {
-				const opened: { pr: PullRequest; loaded?: Details | string } = { pr };
+				const opened: Detail = { pr };
 				detail.set(opened);
+				focus.set(undefined);
 				scroll.set(0);
 				const loaded = await actions.details(pr).catch(errorText);
 				// Dropped when the user went back or opened another PR meanwhile.
@@ -194,46 +219,83 @@ export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise
 				if (detail()) scroll.set(Math.min(maxScroll, Math.max(0, scroll() + by)));
 				else selected.set(prs()[Math.min(prs().length - 1, Math.max(0, cursor() + by))]?.url);
 			};
+			/** One PR up or down in the list; one comment in the details, scrolling it into view. */
+			const step = (by: 1 | -1): void => {
+				const topics = pickable(detail()?.loaded);
+				if (topics.length === 0) return move(by);
+				const index = topics.findIndex(topic => topic.url === focus()) + by;
+				if (index >= topics.length) return move(by);
+				// Above the first comment is the top of the details.
+				const next = topics[index]?.url;
+				focus.set(next);
+				const span = next === undefined ? undefined : spans.get(next);
+				if (!span) scroll.set(0);
+				else scroll.set(Math.min(span.from, Math.max(scroll(), span.to - page)));
+			};
+			const toggle = (): void => {
+				const url = focus();
+				if (url === undefined) return note.set("move to a comment first");
+				const next = new Set(picked());
+				if (!next.delete(url)) next.add(url);
+				picked.set(next);
+				note.set(undefined);
+			};
+			const ask = ({ pr, loaded }: Detail): void => {
+				const urls = picked().size > 0 ? picked() : new Set([focus()]);
+				const topics = pickable(loaded).filter(topic => urls.has(topic.url));
+				if (typeof loaded !== "object" || topics.length === 0) return note.set("select a comment first");
+				done({ pr, details: loaded, topics });
+			};
 
 			const onKey = (key: KeyEvent): boolean => {
 				if (key.kind === "release") return true;
 				const pr = current();
+				const shown = detail();
 				switch (key.id) {
 					case "up":
 					case "k":
-						move(-1);
+						step(-1);
 						break;
 					case "down":
 					case "j":
-						move(1);
+						step(1);
 						break;
 					case "pageUp":
 						move(-page);
 						break;
 					case "pageDown":
-					case "space":
 						move(page);
 						break;
+					case "space":
+						if (shown) toggle();
+						else move(page);
+						break;
+					case "a":
+						if (shown) ask(shown);
+						break;
 					case "enter":
-						if (pr && !detail()) void load(pr);
+						if (!pr || shown) break;
+						picked.set(new Set());
+						void load(pr);
 						break;
 					case "o":
-						if (pr) void run("opening…", () => actions.open(pr));
+						if (pr) void run("opening…", () => actions.open((shown && focus()) ?? pr.url));
 						break;
 					case "r":
 						void run("refreshing…", async () => {
 							await actions.refresh();
-							const shown = detail();
-							if (shown) await load(prs().find(item => item.url === shown.pr.url) ?? shown.pr);
+							const open = detail();
+							if (open) await load(prs().find(item => item.url === open.pr.url) ?? open.pr);
 						});
 						break;
 					case "escape":
 					case "q":
-						if (detail()) detail.set(undefined);
-						else done();
+						note.set(undefined);
+						if (shown) detail.set(undefined);
+						else done(undefined);
 						break;
 					case "ctrl+c":
-						done();
+						done(undefined);
 						break;
 				}
 				return true;
@@ -249,11 +311,15 @@ export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise
 				let body: string[];
 				let hint: string;
 				if (shown) {
-					const rows = detailRows(theme, shown.pr, shown.loaded, inner);
+					spans.clear();
+					const rows = detailRows(theme, shown, { focus: focus(), picked: picked(), spans }, inner);
 					maxScroll = Math.max(0, rows.length - room);
 					const from = Math.min(scroll(), maxScroll);
 					body = rows.slice(from, from + room);
-					hint = `${maxScroll > 0 ? "↑/↓ scroll · " : ""}o browser · r refresh · esc back`;
+					const count = pickable(shown.loaded).filter(topic => picked().has(topic.url)).length;
+					const picking = `↑/↓ comment · space select · a ask agent${count > 0 ? ` (${count})` : ""} · `;
+					const scrolling = maxScroll > 0 ? "↑/↓ scroll · " : "";
+					hint = `${pickable(shown.loaded).length > 0 ? picking : scrolling}o browser · r refresh · esc back`;
 				} else {
 					const index = cursor();
 					const rows = prRows(theme, prs(), state?.repos ?? [], inner - 2);
