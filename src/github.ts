@@ -65,14 +65,18 @@ export interface Remark {
 	author: string;
 	at: number;
 	body: string;
+	/** URL of the review a thread comment was submitted with. */
+	review?: string;
 }
 
-/** Something to answer on a PR: an unresolved review thread, a review or a comment. */
+/** Something said on a PR: a review thread, a review or a comment. */
 export interface Topic {
 	kind: "Review thread" | "Review" | "Comment";
 	url: string;
 	/** Where a thread is, or what a review decided; empty for a comment. */
 	label: string;
+	/** Only threads can be resolved. */
+	resolved: boolean;
 	/** Diff a thread was opened on. */
 	hunk?: string;
 	/** Oldest first; only threads have more than one. */
@@ -86,7 +90,7 @@ export interface Details {
 	deletions: number;
 	files: number;
 	checks: Checks;
-	/** Threads, then reviews, then comments; the last two newest first. */
+	/** Unresolved threads, reviews, comments, resolved threads; reviews and comments newest first. */
 	topics: Topic[];
 }
 
@@ -117,7 +121,7 @@ const DETAILS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
     headRefName baseRefName additions deletions changedFiles
     comments(last:20){nodes{url author{login} bodyText createdAt}}
     reviews(last:50){nodes{url author{login} state bodyText submittedAt}}
-    reviewThreads(first:100){nodes{isResolved path line originalLine comments(first:50){nodes{url diffHunk author{login} bodyText createdAt}}}}
+    reviewThreads(first:100){nodes{isResolved path line originalLine comments(first:50){nodes{url diffHunk author{login} bodyText createdAt pullRequestReview{url}}}}}
     commits(last:1){nodes{commit{${ROLLUP}}}}
   }}
 }`;
@@ -382,7 +386,7 @@ interface RawThread {
 	/** Null once the line is gone from the diff. */
 	line: number | null;
 	originalLine: number | null;
-	comments: Nodes<RawRemark & { diffHunk: string }>;
+	comments: Nodes<RawRemark & { diffHunk: string; pullRequestReview: { url: string } | null }>;
 }
 
 /**
@@ -403,6 +407,7 @@ function reviewTopics(raw: RawDetails): Topic[] {
 			kind: "Review",
 			url: review.url,
 			label: review.state.toLowerCase().replaceAll("_", " "),
+			resolved: false,
 			remarks: [remark(review, review.submittedAt)],
 		});
 	}
@@ -420,8 +425,12 @@ function threadTopic(thread: RawThread): Topic[] {
 			kind: "Review thread",
 			url: opening.url,
 			label: oneLine(thread.line === null ? `${where} (outdated)` : where),
+			resolved: thread.isResolved,
 			hunk: clean(opening.diffHunk),
-			remarks: comments.map(comment => remark(comment, comment.createdAt)),
+			remarks: comments.map(comment => ({
+				...remark(comment, comment.createdAt),
+				review: comment.pullRequestReview?.url,
+			})),
 		},
 	];
 }
@@ -439,6 +448,7 @@ export async function fetchDetails(exec: Exec, pr: PullRequest): Promise<Details
 	);
 	const raw = data.repository?.pullRequest;
 	if (!raw) throw new Error(warning ?? "Pull request not found");
+	const threads = present(raw.reviewThreads).flatMap(threadTopic);
 	return {
 		head: oneLine(raw.headRefName),
 		base: oneLine(raw.baseRefName),
@@ -447,9 +457,7 @@ export async function fetchDetails(exec: Exec, pr: PullRequest): Promise<Details
 		files: raw.changedFiles,
 		checks: summarizeChecks(raw.commits),
 		topics: [
-			...present(raw.reviewThreads)
-				.filter(thread => !thread.isResolved)
-				.flatMap(threadTopic),
+			...threads.filter(thread => !thread.resolved),
 			...reviewTopics(raw),
 			...present(raw.comments)
 				.map(
@@ -457,10 +465,12 @@ export async function fetchDetails(exec: Exec, pr: PullRequest): Promise<Details
 						kind: "Comment",
 						url: comment.url,
 						label: "",
+						resolved: false,
 						remarks: [remark(comment, comment.createdAt)],
 					}),
 				)
 				.reverse(),
+			...threads.filter(thread => thread.resolved),
 		],
 	};
 }

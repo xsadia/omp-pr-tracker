@@ -3,7 +3,7 @@
 An [omp](https://github.com/can1357/oh-my-pi) extension that watches your open GitHub pull requests in the repositories you register.
 
 - A widget over the prompt: CI, review state, conflicts, unresolved threads and comments of each PR.
-- `/prs`: a panel with failed checks, unresolved threads, reviews and recent comments.
+- `/prs`: a panel with failed checks, review threads with their replies, reviews and recent comments.
 - Notifications when CI fails or someone comments.
 - Select comments and ask the agent whether they make sense. You answer them; the agent does not.
 
@@ -36,9 +36,11 @@ Restart omp, then register repositories:
 
 In the panel: `↑`/`↓` move, `enter` details, `o` browser, `r` refresh, `esc` back.
 
+In the details, `enter` shows the comment under the cursor in full, with the code it is about. Under a review are the comments it left in the code. Resolved threads come last.
+
 ## Checking comments
 
-In a PR's details, move to a comment with `↑`/`↓`, select it with `space`, and press `a` to ask the agent about the selected ones, or about the one under the cursor. `o` opens that comment in the browser. Unresolved threads, reviews with text and the last 20 comments can be selected.
+In a PR's details, move to a comment with `↑`/`↓`, select it with `space`, and press `a` to ask the agent about the selected ones, or about the one under the cursor. `o` opens that comment in the browser. Threads, reviews with text and the last 20 comments can be selected.
 
 The agent checks each claim against the PR's code and gives a verdict with evidence, the change it would make, and a reply you could post. If it is busy, it does this after its current work.
 

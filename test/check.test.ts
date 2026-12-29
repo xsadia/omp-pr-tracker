@@ -10,6 +10,7 @@ const remark = (id: string, login: string, bodyText: string, createdAt = EARLY) 
 	bodyText,
 	createdAt,
 	diffHunk: "@@ -1 +1 @@\n+const a = 1;",
+	pullRequestReview: { url: "https://github.com/o/a/pull/1#r1" },
 });
 const thread = (over: Record<string, unknown>) => ({ isResolved: false, path: "src/a.ts", line: 7, originalLine: 5, ...over });
 
@@ -64,8 +65,15 @@ test("topics", async () => {
 			["r1", "approved", ["first look"]],
 			["c2", "", ["new"]],
 			["c1", "", ["old"]],
+			["t4", "src/a.ts:7", ["done"]],
 		],
 	);
+	assert.deepEqual(
+		details.topics.filter(topic => topic.resolved).map(topic => topic.url.split("#")[1]),
+		["t4"],
+	);
+	// Ties a thread to the review that opened it.
+	assert.equal(details.topics[0]!.remarks[0]!.review, details.topics.find(topic => topic.url.endsWith("#r1"))!.url);
 });
 
 test("the prompt has the whole thread, and nothing written by others outside the quotes", async () => {

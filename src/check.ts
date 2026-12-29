@@ -13,7 +13,8 @@ const HUNK_LINES = 20;
 const quote = (text: string): string => text.replace(/^/gm, "> ");
 
 function describe(topic: Topic, index: number): string {
-	const parts = [`## ${index + 1}. ${topic.kind}${topic.label && `: ${topic.label}`}`, topic.url];
+	const title = `${topic.resolved ? "Resolved review thread" : topic.kind}${topic.label && `: ${topic.label}`}`;
+	const parts = [`## ${index + 1}. ${title}`, topic.url];
 	// The commented line is the last one of the hunk.
 	if (topic.hunk) {
 		const hunk = topic.hunk.split("\n").slice(-HUNK_LINES).join("\n");

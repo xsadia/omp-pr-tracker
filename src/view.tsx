@@ -4,7 +4,7 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Check } from "./check.ts";
-import type { Ci, Details, PullRequest, Review, Topic } from "./github.ts";
+import type { Ci, Details, PullRequest, Remark, Review, Topic } from "./github.ts";
 import { errorText, type State } from "./store.ts";
 
 type Theme = ExtensionContext["ui"]["theme"];
@@ -99,7 +99,10 @@ const HEADINGS: Record<Topic["kind"], string> = {
 	Review: "Reviews",
 	Comment: "Comments",
 };
+const headingOf = (topic: Topic): string => (topic.resolved ? "Resolved threads" : HEADINGS[topic.kind]);
+/** Rows of a comment, and of the code under discussion, until it is expanded; the code only shows then. */
 const BODY_ROWS = 6;
+const HUNK_ROWS = 10;
 
 /** What can be picked for the agent: a review that only carries thread comments has no text to check. */
 function pickable(loaded: Details | string | undefined): Topic[] {
@@ -115,11 +118,14 @@ interface Picking {
 	/** URL of the topic under the cursor. */
 	focus: string | undefined;
 	picked: ReadonlySet<string>;
+	/** Topics shown in full. */
+	expanded: ReadonlySet<string>;
 	/** Receives the rows each topic takes, by URL. */
 	spans: Map<string, { from: number; to: number }>;
 }
 
-function detailRows(theme: Theme, { pr, loaded }: Detail, { focus, picked, spans }: Picking, width: number): string[] {
+function detailRows(theme: Theme, { pr, loaded }: Detail, picking: Picking, width: number): string[] {
+	const { focus, picked, expanded, spans } = picking;
 	const rows = [
 		...wrap(`${theme.fg("accent", `#${pr.number}`)} ${theme.bold(pr.title)}`, width),
 		theme.fg("muted", pr.url),
@@ -140,27 +146,54 @@ function detailRows(theme: Theme, { pr, loaded }: Detail, { focus, picked, spans
 		for (const name of pending) rows.push(`  ${ciGlyph(theme, "pending")} ${name}`);
 		if (uncounted > 0) rows.push(theme.fg("dim", `  ${uncounted} more on GitHub`));
 	}
+	const byline = (remark: Remark): string => `${theme.fg("accent", remark.author)} ${theme.fg("dim", ago(remark.at))}`;
+	const text = (body: string, indent: number, full: boolean): void => {
+		if (!body) return;
+		const pad = " ".repeat(indent);
+		// GitHub's text of a suggested change is mostly lines of spaces.
+		const compact = body.replaceAll("\t", "  ").replace(/\n(?: *\n)+/g, "\n");
+		const lines = wrap(compact, Math.max(1, width - indent));
+		for (const line of full ? lines : lines.slice(0, BODY_ROWS)) rows.push(pad + line);
+		if (!full && lines.length > BODY_ROWS) {
+			rows.push(theme.fg("dim", `${pad}… ${plural(lines.length - BODY_ROWS, "more line")}`));
+		}
+	};
 	const canPick = new Set(pickable(loaded));
-	let kind: Topic["kind"] | undefined;
+	let title: string | undefined;
 	for (const topic of loaded.topics) {
-		if (topic.kind !== kind) {
-			kind = topic.kind;
-			const count = loaded.topics.filter(other => other.kind === kind).length;
-			const of = kind === "Comment" && pr.comments > count ? ` of ${pr.comments}` : "";
-			heading(`${HEADINGS[kind]}: ${count}${of}`);
+		if (headingOf(topic) !== title) {
+			title = headingOf(topic);
+			const count = loaded.topics.filter(other => headingOf(other) === title).length;
+			const of = topic.kind === "Comment" && pr.comments > count ? ` of ${pr.comments}` : "";
+			heading(`${title}: ${count}${of}`);
 		}
 		const from = rows.length;
-		const last = topic.remarks[topic.remarks.length - 1]!;
-		const earlier = topic.remarks.length - 1;
+		const full = expanded.has(topic.url);
 		const cursor = topic.url === focus ? theme.fg("accent", "›") : " ";
 		const box = !canPick.has(topic) ? "   " : picked.has(topic.url) ? theme.fg("accent", "[x]") : theme.fg("dim", "[ ]");
-		const label = topic.label && `${topic.kind === "Review thread" ? theme.fg("warning", topic.label) : topic.label} `;
-		const time = `${ago(last.at)}${earlier > 0 ? ` · ${earlier} earlier` : ""}`;
-		rows.push(`${cursor} ${box} ${label}${theme.fg("accent", last.author)} ${theme.fg("dim", time)}`);
-		if (last.body) {
-			const lines = wrap(last.body.replaceAll("\t", "  ").replace(/\n{2,}/g, "\n"), Math.max(1, width - 6));
-			for (const line of lines.slice(0, BODY_ROWS)) rows.push(`      ${line}`);
-			if (lines.length > BODY_ROWS) rows.push(theme.fg("dim", "      …"));
+		const label = topic.kind === "Review thread" ? theme.fg(topic.resolved ? "muted" : "warning", topic.label) : topic.label;
+		const [opening, ...replies] = topic.remarks as [Remark, ...Remark[]];
+		rows.push(`${cursor} ${box} ${byline(opening)} ${label}`);
+		if (full && topic.hunk) {
+			for (const line of topic.hunk.split("\n").slice(-HUNK_ROWS)) {
+				const color = line.startsWith("+") ? "success" : line.startsWith("-") ? "error" : "dim";
+				rows.push(`      ${theme.fg(color, line.replaceAll("\t", "  "))}`);
+			}
+		}
+		text(opening.body, 6, full);
+		for (const reply of replies) {
+			rows.push(`      ${byline(reply)}`);
+			text(reply.body, 8, full);
+		}
+		// What a review says is often only in the threads it opened: name them under its decision.
+		if (topic.kind === "Review") {
+			for (const thread of loaded.topics) {
+				for (const remark of thread.remarks) {
+					if (remark.review !== topic.url) continue;
+					const file = thread.label.slice(thread.label.lastIndexOf("/") + 1);
+					rows.push(`      ${theme.fg("muted", file)} ${remark.body.replace(/\s+/g, " ")}`);
+				}
+			}
 		}
 		spans.set(topic.url, { from, to: rows.length });
 	}
@@ -182,11 +215,21 @@ export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise
 			const detail = signal<Detail | undefined>(undefined);
 			const focus = signal<string | undefined>(undefined);
 			const picked = signal<ReadonlySet<string>>(new Set());
+			const expanded = signal<ReadonlySet<string>>(new Set());
 			const scroll = signal(0);
 			const note = signal<string | undefined>(undefined);
 			let page = 1;
 			let maxScroll = 0;
+			let inner = 1;
 			const spans: Picking["spans"] = new Map();
+			/** Rows of the details at the last painted width; refreshes `spans` and `maxScroll`. */
+			const layout = (shown: Detail): string[] => {
+				spans.clear();
+				const picking = { focus: focus(), picked: picked(), expanded: expanded(), spans };
+				const rows = detailRows(ctx.ui.theme, shown, picking, inner);
+				maxScroll = Math.max(0, rows.length - page);
+				return rows;
+			};
 
 			const prs = (): readonly PullRequest[] => actions.state()?.snapshot?.prs ?? [];
 			// By URL: a refresh may reorder the list under the cursor.
@@ -219,26 +262,44 @@ export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise
 				if (detail()) scroll.set(Math.min(maxScroll, Math.max(0, scroll() + by)));
 				else selected.set(prs()[Math.min(prs().length - 1, Math.max(0, cursor() + by))]?.url);
 			};
+			/** Scrolls as little as needed to show the topic, from its start when it is taller than the panel. */
+			const reveal = (url: string): void => {
+				const span = spans.get(url);
+				if (span) scroll.set(Math.min(span.from, Math.max(scroll(), span.to - page)));
+			};
 			/** One PR up or down in the list; one comment in the details, scrolling it into view. */
 			const step = (by: 1 | -1): void => {
 				const topics = pickable(detail()?.loaded);
 				if (topics.length === 0) return move(by);
-				const index = topics.findIndex(topic => topic.url === focus()) + by;
+				const url = focus();
+				const span = url === undefined ? undefined : spans.get(url);
+				// A comment taller than the panel is read to its end first.
+				if (span && span.to - span.from > page && (by > 0 ? span.to > scroll() + page : span.from < scroll())) {
+					return move(by);
+				}
+				const index = topics.findIndex(topic => topic.url === url) + by;
 				if (index >= topics.length) return move(by);
 				// Above the first comment is the top of the details.
 				const next = topics[index]?.url;
 				focus.set(next);
-				const span = next === undefined ? undefined : spans.get(next);
-				if (!span) scroll.set(0);
-				else scroll.set(Math.min(span.from, Math.max(scroll(), span.to - page)));
+				note.set(undefined);
+				if (next === undefined) scroll.set(0);
+				else reveal(next);
 			};
-			const toggle = (): void => {
+			const toggle = (urls: typeof picked): void => {
 				const url = focus();
 				if (url === undefined) return note.set("move to a comment first");
-				const next = new Set(picked());
+				const next = new Set(urls());
 				if (!next.delete(url)) next.add(url);
-				picked.set(next);
+				urls.set(next);
 				note.set(undefined);
+			};
+			const expand = (shown: Detail): void => {
+				toggle(expanded);
+				const url = focus();
+				if (url === undefined) return;
+				layout(shown);
+				reveal(url);
 			};
 			const ask = ({ pr, loaded }: Detail): void => {
 				const urls = picked().size > 0 ? picked() : new Set([focus()]);
@@ -267,16 +328,19 @@ export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise
 						move(page);
 						break;
 					case "space":
-						if (shown) toggle();
+						if (shown) toggle(picked);
 						else move(page);
 						break;
 					case "a":
 						if (shown) ask(shown);
 						break;
 					case "enter":
-						if (!pr || shown) break;
-						picked.set(new Set());
-						void load(pr);
+						if (shown) expand(shown);
+						else if (pr) {
+							picked.set(new Set());
+							expanded.set(new Set());
+							void load(pr);
+						}
 						break;
 					case "o":
 						if (pr) void run("opening…", () => actions.open((shown && focus()) ?? pr.url));
@@ -304,20 +368,18 @@ export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise
 			const paint = (width: number): string[] => {
 				const theme = ctx.ui.theme;
 				const state = actions.state();
-				const inner = Math.max(1, width - 2);
+				inner = Math.max(1, width - 2);
 				const room = Math.max(3, ui.size().rows - 6);
 				page = room;
 				const shown = detail();
 				let body: string[];
 				let hint: string;
 				if (shown) {
-					spans.clear();
-					const rows = detailRows(theme, shown, { focus: focus(), picked: picked(), spans }, inner);
-					maxScroll = Math.max(0, rows.length - room);
+					const rows = layout(shown);
 					const from = Math.min(scroll(), maxScroll);
 					body = rows.slice(from, from + room);
 					const count = pickable(shown.loaded).filter(topic => picked().has(topic.url)).length;
-					const picking = `↑/↓ comment · space select · a ask agent${count > 0 ? ` (${count})` : ""} · `;
+					const picking = `↑/↓ comment · enter expand · space select · a ask agent${count > 0 ? ` (${count})` : ""} · `;
 					const scrolling = maxScroll > 0 ? "↑/↓ scroll · " : "";
 					hint = `${pickable(shown.loaded).length > 0 ? picking : scrolling}o browser · r refresh · esc back`;
 				} else {
