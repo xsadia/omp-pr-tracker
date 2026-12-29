@@ -1,0 +1,284 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+/** The widget over the prompt and the `/prs` panel. */
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import type { Ci, Details, PullRequest, Remark, Review } from "./github.ts";
+import { errorText, type State } from "./store.ts";
+
+type Theme = ExtensionContext["ui"]["theme"];
+
+const WIDGET_ROWS = 8;
+const MIN_TITLE = 12;
+
+const CI: Record<Ci, { symbol: string; color: string; label: string }> = {
+	success: { symbol: "status.success", color: "success", label: "passing" },
+	failure: { symbol: "status.error", color: "error", label: "failing" },
+	pending: { symbol: "status.running", color: "warning", label: "running" },
+	none: { symbol: "status.shadowed", color: "dim", label: "no checks" },
+};
+const REVIEW: Record<Review, { color: string; label: string }> = {
+	draft: { color: "muted", label: "draft" },
+	approved: { color: "success", label: "approved" },
+	changes: { color: "error", label: "changes requested" },
+	required: { color: "warning", label: "review required" },
+	none: { color: "dim", label: "no review" },
+};
+
+function ago(at: number): string {
+	const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
+	if (seconds < 60) return `${seconds}s ago`;
+	if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+	if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h ago`;
+	return `${Math.floor(seconds / 86_400)}d ago`;
+}
+const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
+function ciGlyph(theme: Theme, ci: Ci): string {
+	return theme.fg(CI[ci].color, theme.symbols.symbol(CI[ci].symbol));
+}
+
+function statusText(theme: Theme, pr: PullRequest): string {
+	const parts = [theme.fg(REVIEW[pr.review].color, REVIEW[pr.review].label)];
+	if (pr.conflicts) parts.push(theme.fg("error", "conflicts"));
+	if (pr.unresolved > 0) parts.push(theme.fg("warning", `${pr.unresolved} unresolved`));
+	if (pr.comments > 0) parts.push(theme.fg("muted", plural(pr.comments, "comment")));
+	return parts.join(theme.fg("dim", " · "));
+}
+
+/** One row per PR: CI, number, repo when several are registered, title in the space left, status. */
+function prRows(theme: Theme, prs: readonly PullRequest[], repos: readonly string[], width: number): string[] {
+	const short = (repo: string): string => repo.slice(repo.indexOf("/") + 1);
+	const ambiguous = new Set(repos.map(short)).size < repos.length;
+	const cells = prs.map(pr => {
+		const repo = repos.length > 1 ? ` ${theme.fg("muted", ambiguous ? pr.repo : short(pr.repo))}` : "";
+		return { pr, left: `${ciGlyph(theme, pr.ci)} ${theme.fg("accent", `#${pr.number}`)}${repo}`, status: statusText(theme, pr) };
+	});
+	const leftWidth = Math.max(0, ...cells.map(cell => visibleWidth(cell.left)));
+	const statusWidth = Math.max(0, ...cells.map(cell => visibleWidth(cell.status)));
+	const titleWidth = width - leftWidth - statusWidth - 4;
+	return cells.map(({ pr, left, status }) => {
+		const title = titleWidth >= MIN_TITLE ? `${padTo(truncate(pr.title, titleWidth), titleWidth)}  ` : "";
+		return truncate(`${padTo(left, leftWidth)}  ${title}${status}`, width);
+	});
+}
+
+function summary(theme: Theme, state: State | undefined): string {
+	const title = theme.style("accent strong", "PRs");
+	const snapshot = state?.snapshot;
+	const parts: string[] = [];
+	if (snapshot && snapshot.fetchedAt > 0) {
+		const shown = snapshot.prs.length;
+		parts.push(theme.fg("muted", snapshot.total > shown ? `${shown} of ${snapshot.total} open` : `${shown} open`));
+		parts.push(theme.fg("dim", `updated ${ago(snapshot.fetchedAt)}`));
+	}
+	const error = state?.error ?? snapshot?.error;
+	if (error) parts.push(theme.fg("warning", error));
+	if (parts.length === 0) parts.push(theme.fg("dim", state?.repos.length === 0 ? "no repos registered" : "loading…"));
+	return `${title}  ${parts.join(theme.fg("dim", " · "))}`;
+}
+
+export function Widget(props: { ctx: ExtensionContext; state: () => State | undefined }) {
+	const paint = (width: number): string[] => {
+		const theme = props.ctx.ui.theme;
+		const state = props.state();
+		const prs = state?.snapshot?.prs ?? [];
+		const rows = [
+			truncate(summary(theme, state), width),
+			...prRows(theme, prs.slice(0, WIDGET_ROWS), state?.repos ?? [], width),
+		];
+		if (prs.length > WIDGET_ROWS) rows.push(theme.fg("dim", truncate(`${prs.length - WIDGET_ROWS} more in /prs`, width)));
+		return rows;
+	};
+	return <canvas paint={paint} />;
+}
+
+function detailRows(theme: Theme, pr: PullRequest, loaded: Details | string | undefined, width: number): string[] {
+	const rows = [
+		...wrap(`${theme.fg("accent", `#${pr.number}`)} ${theme.bold(pr.title)}`, width),
+		theme.fg("muted", pr.url),
+		`${ciGlyph(theme, pr.ci)} ${theme.fg(CI[pr.ci].color, `CI ${CI[pr.ci].label}`)}${theme.fg("dim", " · ")}${statusText(theme, pr)}`,
+	];
+	if (loaded === undefined) return [...rows, "", theme.fg("dim", "loading…")];
+	if (typeof loaded === "string") return [...rows, "", ...wrap(theme.fg("error", loaded), width)];
+
+	const heading = (text: string): void => void rows.push("", theme.style("strong", text));
+	const body = (text: string, limit: number): void => {
+		const lines = wrap(text.replaceAll("\t", "  ").replace(/\n{2,}/g, "\n"), width - 4);
+		for (const line of lines.slice(0, limit)) rows.push(`    ${line}`);
+		if (lines.length > limit) rows.push(theme.fg("dim", "    …"));
+	};
+	const byline = (remark: Remark, extra?: string): void => {
+		rows.push(`  ${extra ? `${extra} ` : ""}${theme.fg("accent", remark.author)} ${theme.fg("dim", ago(remark.at))}`);
+	};
+
+	rows.push(
+		theme.fg("muted", `${loaded.head} → ${loaded.base} · +${loaded.additions} −${loaded.deletions} in ${plural(loaded.files, "file")}`),
+	);
+	const { failing, pending, passed, skipped, uncounted } = loaded.checks;
+	if (failing.length + pending.length + passed + skipped > 0) {
+		heading(`Checks: ${failing.length} failed, ${pending.length} running, ${passed} passed, ${skipped} skipped`);
+		for (const name of failing) rows.push(`  ${ciGlyph(theme, "failure")} ${name}`);
+		for (const name of pending) rows.push(`  ${ciGlyph(theme, "pending")} ${name}`);
+		if (uncounted > 0) rows.push(theme.fg("dim", `  ${uncounted} more on GitHub`));
+	}
+	if (loaded.threads.length > 0) {
+		heading(`Unresolved threads: ${loaded.threads.length}`);
+		for (const thread of loaded.threads) {
+			byline(thread, theme.fg("warning", thread.where));
+			body(thread.body, 4);
+		}
+	}
+	if (loaded.reviews.length > 0) {
+		heading("Reviews");
+		for (const review of loaded.reviews) {
+			byline(review, review.state);
+			if (review.body) body(review.body, 4);
+		}
+	}
+	if (loaded.comments.length > 0) {
+		heading(pr.comments > loaded.comments.length ? `Last ${loaded.comments.length} of ${pr.comments} comments` : "Comments");
+		for (const comment of loaded.comments) {
+			byline(comment);
+			body(comment.body, 6);
+		}
+	}
+	return rows;
+}
+
+export interface PanelActions {
+	state: () => State | undefined;
+	refresh: () => Promise<void>;
+	details: (pr: PullRequest) => Promise<Details>;
+	open: (pr: PullRequest) => Promise<void>;
+}
+
+/** Shows the panel and resolves once it closes. */
+export function openPanel(ctx: ExtensionContext, actions: PanelActions): Promise<void> {
+	return ctx.ui.custom<void>(
+		(ui, _theme, _keybindings, done) => {
+			const selected = signal<string | undefined>(undefined);
+			const detail = signal<{ pr: PullRequest; loaded?: Details | string } | undefined>(undefined);
+			const scroll = signal(0);
+			const note = signal<string | undefined>(undefined);
+			let page = 1;
+			let maxScroll = 0;
+
+			const prs = (): readonly PullRequest[] => actions.state()?.snapshot?.prs ?? [];
+			// By URL: a refresh may reorder the list under the cursor.
+			const cursor = (): number =>
+				Math.max(
+					0,
+					prs().findIndex(pr => pr.url === selected()),
+				);
+			const current = (): PullRequest | undefined => detail()?.pr ?? prs()[cursor()];
+
+			const run = async (label: string, work: () => Promise<void>): Promise<void> => {
+				note.set(label);
+				try {
+					await work();
+					note.set(undefined);
+				} catch (error) {
+					note.set(errorText(error));
+				}
+			};
+			const load = async (pr: PullRequest): Promise<void> => {
+				const opened: { pr: PullRequest; loaded?: Details | string } = { pr };
+				detail.set(opened);
+				scroll.set(0);
+				const loaded = await actions.details(pr).catch(errorText);
+				// Dropped when the user went back or opened another PR meanwhile.
+				if (detail.peek() === opened) detail.set({ pr, loaded });
+			};
+			const move = (by: number): void => {
+				if (detail()) scroll.set(Math.min(maxScroll, Math.max(0, scroll() + by)));
+				else selected.set(prs()[Math.min(prs().length - 1, Math.max(0, cursor() + by))]?.url);
+			};
+
+			const onKey = (key: KeyEvent): boolean => {
+				if (key.kind === "release") return true;
+				const pr = current();
+				switch (key.id) {
+					case "up":
+					case "k":
+						move(-1);
+						break;
+					case "down":
+					case "j":
+						move(1);
+						break;
+					case "pageUp":
+						move(-page);
+						break;
+					case "pageDown":
+					case "space":
+						move(page);
+						break;
+					case "enter":
+						if (pr && !detail()) void load(pr);
+						break;
+					case "o":
+						if (pr) void run("opening…", () => actions.open(pr));
+						break;
+					case "r":
+						void run("refreshing…", async () => {
+							await actions.refresh();
+							const shown = detail();
+							if (shown) await load(prs().find(item => item.url === shown.pr.url) ?? shown.pr);
+						});
+						break;
+					case "escape":
+					case "q":
+						if (detail()) detail.set(undefined);
+						else done();
+						break;
+					case "ctrl+c":
+						done();
+						break;
+				}
+				return true;
+			};
+
+			const paint = (width: number): string[] => {
+				const theme = ctx.ui.theme;
+				const state = actions.state();
+				const inner = Math.max(1, width - 2);
+				const room = Math.max(3, ui.size().rows - 6);
+				page = room;
+				const shown = detail();
+				let body: string[];
+				let hint: string;
+				if (shown) {
+					const rows = detailRows(theme, shown.pr, shown.loaded, inner);
+					maxScroll = Math.max(0, rows.length - room);
+					const from = Math.min(scroll(), maxScroll);
+					body = rows.slice(from, from + room);
+					hint = `${maxScroll > 0 ? "↑/↓ scroll · " : ""}o browser · r refresh · esc back`;
+				} else {
+					const index = cursor();
+					const rows = prRows(theme, prs(), state?.repos ?? [], inner - 2);
+					const from = Math.max(0, Math.min(index - Math.floor(room / 2), rows.length - room));
+					body = rows
+						.map((row, at) => (at === index ? `${theme.fg("accent", "›")} ${row}` : `  ${row}`))
+						.slice(from, from + room);
+					if (body.length === 0) {
+						body = [
+							theme.fg(
+								"muted",
+								state?.repos.length ? "No open pull requests." : "Register a repo with /prs add owner/repo",
+							),
+						];
+					}
+					hint = "↑/↓ select · enter details · o browser · r refresh · esc close";
+				}
+				const status = note();
+				const footer = theme.fg("dim", hint) + (status ? theme.fg("warning", `  ${status}`) : "");
+				const rule = theme.fg("border", theme.symbols.box.horizontal.repeat(width));
+				return [rule, ...[summary(theme, state), "", ...body, "", footer].map(row => truncate(` ${row}`, width))];
+			};
+
+			return <canvas paint={paint} onKey={onKey} />;
+		},
+		{ overlay: true },
+	);
+}
